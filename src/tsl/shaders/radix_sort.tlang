@@ -1,0 +1,143 @@
+[extend!('subgroup')]
+
+// compiler constants
+#define BLOCK_SIZE {{ BLOCK_SIZE }}
+#define WARP_SIZE {{ WARP_SIZE }}
+#define RADIX_BITS {{ RS_RADIX_BITS }}
+
+// constants
+const uint UINT_MAX = 0xffffffffu;
+const uint RADIX_BUCKETS = 1u << RADIX_BITS;
+
+const uint NUM_WARPS = BLOCK_SIZE / WARP_SIZE;
+const uint WARP_HIST_SIZE = NUM_WARPS * RADIX_BUCKETS;
+
+// ssbos
+layout(std430) buffer InputPairs { uvec2 inputPairs[]; };
+layout(std430) buffer DeviceHist { uint deviceHist[]; };
+layout(std430) buffer OutputPairs { uvec2 outputPairs[]; };
+
+// global uniforms
+uniform uint numElements;
+
+// kernel declarations
+[shader('compute'), numthreads(256, 1, 1)]
+void randomize() {
+    const uint gid = gl_GlobalInvocationID.x;
+    if (gid >= numElements) return;
+    
+    uint r = inputPairs[gid].x;
+    r = 1664525 * r + 1013894223;
+    r ^= (r << 13);
+    r ^= (r >> 17);
+    r ^= (r << 5);
+    inputPairs[gid] = uvec2(r, 0);
+}
+
+[shader('compute'), numthreads(256, 1, 1)]
+[resourceblock(
+    uniform uint shift, mask;
+    shared uint blockHist[RADIX_BUCKETS];
+)]
+void buildDeviceHistogram() {
+    // each thread zeroes one (or more) buckets
+    const uint tid = gl_LocalInvocationID.x;
+#if RADIX_BUCKETS <= BLOCK_SIZE
+    if (tid < RADIX_BUCKETS) blockHist[tid] = 0;
+#else
+    for (uint i = tid; i < RADIX_BUCKETS; i += BLOCK_SIZE) 
+        blockHist[i] = 0;
+#endif
+    barrier();
+
+    // accumulate values
+    const uint gid = gl_GlobalInvocationID.x;
+    const uint bucket = gid < numElements ? (inputPairs[gid].x >> shift) & mask : RADIX_BUCKETS - 1;
+
+    // reduce each bucket by warp
+    // -> reduces atomics by factor of WARP_SIZE
+    [unroll]
+    for (uint b = 0; b < RADIX_BUCKETS; b++) {
+        uint sum = subgroupAdd(bucket == b ? 1u : 0u);
+        if (subgroupElect()) atomicAdd(blockHist[b], sum);
+    } barrier();
+
+    // set each bucket
+#if RADIX_BUCKETS <= BLOCK_SIZE
+    if (tid < RADIX_BUCKETS)
+        deviceHist[tid * gl_NumWorkGroups.x + gl_WorkGroupID.x] = blockHist[tid];
+#else
+    for (uint i = tid; i < RADIX_BUCKETS; i += BLOCK_SIZE)
+        deviceHist[i * gl_NumWorkGroups.x + gl_WorkGroupID.x] = blockHist[i];
+#endif
+}
+
+[shader('compute'), numthreads(256, 1, 1)]
+[resourceblock(
+    uniform uint shift, mask, passBits;
+    shared uint warpHist[WARP_HIST_SIZE];
+    shared uint blockHist[RADIX_BUCKETS];
+)]
+void scatter() {
+    const uint gid = gl_GlobalInvocationID.x;
+    const uvec2 elem = gid < numElements ? inputPairs[gid] : uvec2(UINT_MAX);
+    const uint radix = (elem.x >> shift) & mask;
+
+    // reset each bucket to 0 in the warp level histograms
+    const uint tid = gl_LocalInvocationID.x;
+    for (uint i = tid; i < WARP_HIST_SIZE; i += BLOCK_SIZE) warpHist[i] = 0;
+    barrier();
+
+    // get the local rank
+    uvec4 warpFlags = uvec4(UINT_MAX);
+    [unroll]
+    for (uint k = 0; k < passBits; ++k) {
+        const bool t2 = ((elem.x >> (k + shift)) & 1u) == 0u;
+        uvec4 ballot = subgroupBallot(t2);
+        warpFlags &= (t2 ? 0u : UINT_MAX) ^ ballot;
+    }
+
+    const uint wid = gl_SubgroupID;
+    const uint rank = subgroupBallotExclusiveBitCount(warpFlags);
+    if (rank == 0) warpHist[HIST_INDEX(radix, wid)] = subgroupBallotBitCount(warpFlags);
+    barrier();
+
+    // scan over the histograms from all subgroups
+#if RADIX_BUCKETS <= BLOCK_SIZE
+    if (tid < RADIX_BUCKETS) {
+        // scan the subgroups
+        uint sum = 0;
+        #pragma unroll
+        for (uint i = 0; i < NUM_WARPS; ++i) {
+            const uint temp = warpHist[HIST_INDEX(tid, i)];
+            warpHist[HIST_INDEX(tid, i)] = sum;
+            sum += temp;
+        }
+    } barrier();
+
+#else
+    #pragma unroll
+    for (uint b = tid; b < RADIX_BUCKETS; b += BLOCK_SIZE) {
+        // scan the subgroups
+        uint sum = 0;
+        #pragma unroll
+        for (uint i = 0; i < NUM_WARPS; ++i) {
+            const uint temp = warpHist[HIST_INDEX(tid, i)];
+            warpHist[HIST_INDEX(tid, i)] = sum;
+            sum += temp;
+        }
+    } barrier();
+#endif
+
+    // calculate the block level rank
+    uint dhsIndex = radix * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    uint globalPos = rank + warpHist[HIST_INDEX(radix, wid)] + deviceHist[dhsIndex];
+
+    // ensure global pos is within a valid range
+    if (globalPos < numElements) outputPairs[globalPos] = elem;
+}
+
+// helpers
+uint HIST_INDEX(uint bucket, uint warp) {
+    return RADIX_BUCKETS * warp + bucket;
+}

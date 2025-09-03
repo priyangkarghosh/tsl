@@ -1,0 +1,19 @@
+[project]
+name = "tsl"
+version = "9.3.250"
+description = "Tlang standard library"
+authors = [{ name = "Priyangkar Ghosh", email = "priyangkar.ghosh@gmail.com" }]
+readme = "README.md"
+requires-python = ">=3.9"
+
+dependencies = [
+    "tlang @ git+https://github.com/priyangkarghosh/tlang.git",
+]
+
+[build-system]
+requires = ["setuptools>=61", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+exclude = ["*.egg-info", "build*", "dist*"]

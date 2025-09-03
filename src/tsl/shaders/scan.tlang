@@ -1,0 +1,87 @@
+[extend!('subgroup')]
+
+// compiler constants
+#define BLOCK_SIZE {{ BLOCK_SIZE }}
+#define WARP_SIZE {{ WARP_SIZE }}
+#define ELEMS_PER_THREAD {{ SCAN_ELEMS_PER_THREAD }}
+
+// constants
+const uint NUM_WARPS = (BLOCK_SIZE * ELEMS_PER_THREAD) / WARP_SIZE;
+
+// ssbos
+layout(std430) buffer Inputs { uint inputs[]; };
+layout(std430) buffer BlockSums { uint blockSums[]; }; // assume buffer is rebinded to a different offset each pass
+
+// global uniforms
+uniform uint numElements;
+uniform uint inputOffset, blockSumsOffset;
+
+// kernel declarations
+[shader('compute'), numthreads(256, 1, 1)]
+[resourceblock(
+    shared uint warpTotals[NUM_WARPS];
+)]
+void scan() {
+    // calculate the base index
+    const uint base = gl_GlobalInvocationID.x * ELEMS_PER_THREAD;
+
+    // scan over inputs per thread
+    uint threadSum = 0;
+    uint threadScan[ELEMS_PER_THREAD];
+
+    [unroll]
+    for (uint i = 0; i < ELEMS_PER_THREAD; ++i) {
+        const uint gid = base + i;
+        const uint val = gid < numElements ? inputs[inputOffset + gid] : 0;
+
+        // scan the input using a running sum
+        threadScan[i] = threadSum;
+        threadSum += val;
+    }
+
+    // exclusive scan per subgroup
+    uint bid = gl_SubgroupID;
+    uint warpSum = subgroupAdd(threadSum);
+    uint warpScan = subgroupExclusiveAdd(threadSum);
+    if (subgroupElect()) warpTotals[bid] = warpSum;
+    barrier(); // wait for all subgroups to finish
+
+    // scan the totals from each subgroup
+    uint tid = gl_LocalInvocationID.x;
+    if (tid < NUM_WARPS) {
+        uint val = warpTotals[tid];
+        uint scan = subgroupExclusiveAdd(val);
+        warpTotals[tid] = scan;
+    } barrier();
+
+    // calculate the carry and propogate to each value in the thread
+    uint carry = warpTotals[bid] + warpScan;
+    #pragma unroll
+    for (uint i = 0; i < ELEMS_PER_THREAD; ++i) {
+        const uint gid = base + i;
+        if (gid < numElements)
+            inputs[inputOffset + gid] = threadScan[i] + carry;
+    }
+
+    // write the block sum
+    if (tid == BLOCK_SIZE - 1)
+        blockSums[blockSumsOffset + gl_WorkGroupID.x] = carry + threadSum;
+}
+
+[shader('compute'), numthreads(256, 1, 1)]
+void propagate() {
+    // first block does not require an add
+    uint bid = gl_WorkGroupID.x;
+    if (bid != 0) {
+        // get the block sum reading for this thread
+        uint offset = blockSums[blockSumsOffset + bid];
+        uint base = gl_GlobalInvocationID.x * ELEMS_PER_THREAD;
+
+        [unroll]
+        for (int i = 0; i < ELEMS_PER_THREAD; i++) {
+            uint gid = base + i;
+            if (gid < numElements) 
+                inputs[inputOffset + gid] += offset;
+        }
+    }
+}
