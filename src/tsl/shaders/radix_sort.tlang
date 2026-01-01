@@ -21,7 +21,7 @@ layout(std430) buffer OutputPairs { uvec2 outputPairs[]; };
 uniform uint numElements;
 
 // kernel declarations
-[shader('compute'), numthreads(256, 1, 1)]
+[shader('compute'), numthreads(BLOCK_SIZE, 1, 1)]
 void randomize() {
     const uint gid = gl_GlobalInvocationID.x;
     if (gid >= numElements) return;
@@ -34,7 +34,7 @@ void randomize() {
     inputPairs[gid] = uvec2(r, 0);
 }
 
-[shader('compute'), numthreads(256, 1, 1)]
+[shader('compute'), numthreads(BLOCK_SIZE, 1, 1)]
 [resourceblock(
     uniform uint shift, mask;
     shared uint blockHist[RADIX_BUCKETS];
@@ -72,7 +72,7 @@ void buildDeviceHistogram() {
 #endif
 }
 
-[shader('compute'), numthreads(256, 1, 1)]
+[shader('compute'), numthreads(BLOCK_SIZE, 1, 1)]
 [resourceblock(
     uniform uint shift, mask, passBits;
     shared uint warpHist[WARP_HIST_SIZE];
